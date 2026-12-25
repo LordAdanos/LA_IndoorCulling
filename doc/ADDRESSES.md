@@ -7,15 +7,17 @@ by the in-game log (`doc\INGAME_TEST.md`). Analysis: `ANALYSE.md`.
 
 ## Exe check
 
-Twenty-eight FNV-1a hashes, one per range (`kRanges` / `kExpected` in `src/la_indoorculling.cpp`). Any difference: no patch, and
+Twenty-nine FNV-1a hashes, one per range (`kRanges` / `kExpected` in `src/la_indoorculling.cpp`). Any difference: no patch, and
 the log names the range. Function entries are left out on purpose (renderer replacements detour
-`zCBspTree::Render` and `zCWorld::Render` there).
+`zCBspTree::Render` and `zCWorld::Render` there), and so is the call at `0x0053069D` (`zMAT4::GetTranslation` of the
+camera vob), which camera plugins redirect.
 
 | Range | Hash | What the plugin relies on |
 |---|---|---|
 | `0x0052E4E8`–`0x0052E536` | `0x2866BFFC` | `AddVobsToRenderListOutdoor` (outdoor leaf): a vob whose `+0xBC` ground polygon has a material with a sector (`+0x18` → `+0x44` ≠ 0) is skipped; then the show-visual test `test byte [ecx+0x104],1` |
 | `0x00535180`–`0x00535199` | `0x723CB5E8` | `zCBspTree::GetSectorNameVobIsIn`: `vob+0xBC` → `poly+0x18` → `material+0x44` = `zCBspSector*` whose first member is its name (`zSTRING`) |
-| `0x00530681`–`0x0053073B` | `0x97FB5577` | `zCBspTree::Render`, outdoor mode: ray from the camera vob's position down by `[0x00831BE8]` (= 50000.0), `push 0x60` flags, `call TraceRay`; hit polygon with flag `+0x31 & 8` (sector polygon) and (not a portal `& 3` or its material has a sector) → camera sector = `material+0x44`, then `ActivateSectorRec` (call at `0x0053084B`) |
+| `0x00530681`–`0x0053069D` | `0x011223B6` | `zCBspTree::Render`, outdoor mode: the sector ray starts at the position of the camera vob |
+| `0x005306A2`–`0x0053073B` | `0x56666A98` | `zCBspTree::Render`, outdoor mode: ray from there down by `[0x00831BE8]` (= 50000.0), `push 0x60` flags, `call TraceRay`; hit polygon with flag `+0x31 & 8` (sector polygon) and (not a portal `& 3` or its material has a sector) → camera sector = `material+0x44`, then `ActivateSectorRec` (call at `0x0053084B`) |
 | `0x005346F9`–`0x00534726` | `0xE20A59BA` | `zCBspSector::ActivateSectorRec`: `mov ecx,[0x008D4944]` (bspFrameCtr) … `mov [ebp+0x3C],ecx` = sector activated in this frame |
 | `0x00530A8C`–`0x00530AB8` | `0x14FE26DE` | `zCBspTree::Render` end: `tree+0x88` + 1 (frame counter; copied to bspFrameCtr at the start) |
 | `0x00532550`–`0x00532566` | `0xDDBA5D4B` | `zCBspTree::TraceRay` entry (`__thiscall`, 6 arguments) |

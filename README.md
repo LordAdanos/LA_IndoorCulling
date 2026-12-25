@@ -32,7 +32,7 @@ Details in `doc/ANALYSE.md`, addresses in `doc/ADDRESSES.md`.
 5. Before the game writes a savegame (menu save, level change) every hidden object is shown again, so nothing of this
    ends up in a savegame.
 
-The plugin is guarded by FNV-1a hashes of 28 code ranges it relies on (Steam `Gothic2.exe`, 9,038,140 bytes), the
+The plugin is guarded by FNV-1a hashes of 29 code ranges it relies on (Steam `Gothic2.exe`, 9,038,140 bytes), the
 file size and the original bytes of its two patch sites. On any mismatch it patches nothing and writes the reason to
 `LA_IndoorCulling.log`.
 
@@ -71,6 +71,28 @@ Uninstall: delete both files (and `LA_IndoorCulling.log`). Savegames are not aff
 | `Diag` | 0 | 1 = log the first 100 collected objects and every change of the visible count (turns the log on) |
 | `DiagMaxLines` | 400 | maximum number of Diag lines |
 
+## Change channel for other modules (v1.1)
+
+Other code in the game process (for example a renderer replacement) can follow every switch the plugin makes, without
+reading the "show visual" bit of every object every frame. The interface is a plain C header,
+`include/la_ic_show_channel.h`, with a stable ABI (version 1). It needs no Union or SDK headers.
+
+- The DLL exports `LA_IndoorCulling_GetShowChannel(uint32_t abi)` (`__cdecl`, undecorated name). It returns a
+  pointer to a read-only block for ABI 1, and `NULL` for any other version. Find it with
+  `GetModuleHandleA("LA_IndoorCulling.dll")` and `GetProcAddress`. The block stays valid until the process ends,
+  because the DLL is never unloaded.
+- The block holds a header (magic `LAIC`, ABI, size, capacity, state, generation, write count, frame) and a ring of
+  8,192 entries `{object address, written value}`. There is one entry per write the plugin makes, including the
+  restores before a savegame.
+- Reading: the helper `LA_IC_Poll` in the header copies the new entries and is safe from any thread. It returns
+  `RESYNC` when the reader fell 8,192 or more entries behind, or when the generation changed. The generation changes
+  before the plugin lets go of the objects it holds (world change, savegame load, fail-safe), so after a change the
+  old addresses may no longer exist. It returns `INACTIVE` while the plugin is off.
+- The entries are hints. Scripts and other plugins change the same bit without publishing anything. A reader must
+  check each address against its own object list before it touches it, and it should keep its own slower full check.
+- Cost for the plugin: one 8-byte store and one atomic increment per switch, and 64 KB of memory. Nothing changes when
+  no reader is present.
+
 ## Log
 
 `LA_IndoorCulling.log` next to the DLL (with `Log=1` or `Diag=1`): load line with the code check, one line per collected
@@ -89,8 +111,9 @@ SHA-256 in `CHANGELOG.md`.
 started): code hashes and byte checks, both patch sites (patch, restore, foreign bytes refused), the name list, the room
 logic on hand-built worlds in the game's memory layout (room pass, camera room, neighbours, savegame restore, objects
 leaving the world, reference counts, foreign changes), the three modes with every excluded kind of object, edge cases
-(ini parsing, textures not loaded yet, broken counts and pointers, moved objects, unknown camera) and the two assembler
-stubs (registers, stack). In-game test: `doc\INGAME_TEST.md`.
+(ini parsing, textures not loaded yet, broken counts and pointers, moved objects, unknown camera), the two assembler
+stubs (registers, stack), and the change channel (every write published, generation, overflow, a writer/reader thread
+stress test). In-game test: `doc\INGAME_TEST.md`.
 
 ## Support
 
@@ -104,6 +127,7 @@ Developed with AI assistance; tested by the author.
 |---|---|
 | `src/la_indoorculling.cpp` | the whole plugin |
 | `src/la_exe_image.h` | test-harness loader (maps `Gothic2.exe`) |
+| `include/la_ic_show_channel.h` | change channel for other modules (C header, ABI 1) |
 | `release/` | ready-to-use DLL and INI (hashes in `CHANGELOG.md`) |
 | `doc/ANALYSE.md`, `doc/ADDRESSES.md`, `doc/INGAME_TEST.md` | analysis, addresses, in-game test |
 | `test/` | harness and test runner |

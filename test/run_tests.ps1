@@ -9,6 +9,7 @@
   logic       : room logic on a hand-built world (engine pass, camera room, neighbours, save, vob leaving, references)
   modes       : Mode=alpha / all / list, never NPCs / items / mobs / lights / physics / children of moving vobs / models
   stubs       : render / save assembler stubs (registers, stack, fs:[0])
+  channel     : change channel for other modules (publish, generation, overflow, thread stress)
   all         : everything
 .PARAMETER GameDir  Gothic II folder with System\Gothic2.exe (Steam 2.6 fix). Mandatory, only read.
 .PARAMETER OutDir   logs (default: test\out next to this script)
@@ -16,7 +17,7 @@
   pwsh -NoProfile -File test\run_tests.ps1 -GameDir '<Gothic II folder>'
 #>
 param([Parameter(Mandatory = $true)][string]$GameDir,
-    [ValidateSet('fingerprint', 'patchcheck', 'names', 'logic', 'modes', 'edge', 'stubs', 'all')][string]$Test = 'all', [string]$OutDir = '')
+    [ValidateSet('fingerprint', 'patchcheck', 'names', 'logic', 'modes', 'edge', 'stubs', 'channel', 'all')][string]$Test = 'all', [string]$OutDir = '')
 $ErrorActionPreference = 'Stop'
 $out = if ($OutDir) { $OutDir } else { Join-Path $PSScriptRoot 'out' }
 New-Item -ItemType Directory -Force $out | Out-Null
@@ -24,7 +25,7 @@ $harness = Join-Path $PSScriptRoot '..\build\laic_harness.exe'
 if (-not (Test-Path $harness)) { & cmd /c (Join-Path $PSScriptRoot '..\build.bat'); if ($LASTEXITCODE) { exit 1 } }
 $exe = Join-Path $GameDir 'System\Gothic2.exe'
 $fail = 0
-foreach ($t in @('fingerprint', 'patchcheck', 'names', 'logic', 'modes', 'edge', 'stubs')) {
+foreach ($t in @('fingerprint', 'patchcheck', 'names', 'logic', 'modes', 'edge', 'stubs', 'channel')) {
     if ($Test -ne 'all' -and $Test -ne $t) { continue }
     $log = Join-Path $out "test_$t.log"
     Write-Host "== $t -> $log"

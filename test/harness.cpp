@@ -15,6 +15,9 @@
 //                 pointers, garbage counts, sector list replaced, grandparents / siblings of moving vobs, stale
 //                 bspFrameCtr, NaN camera, TraceRay fault, moved vob, indoor world mode
 //   stubs       : the naked render / save stubs called like the engine calls them (registers, stack, fs:[0])
+//   channel     : change channel (include\la_ic_show_channel.h): export, layout, every write published with its value,
+//                 DryRun publishes nothing, generation on release / fail-safe, overflow and partial reads, and a
+//                 writer / reader thread stress test (no torn, lost or reordered entry is ever accepted)
 #define LAIC_NO_DLLMAIN
 #include "../src/la_indoorculling.cpp"
 #include "../src/la_exe_image.h"
@@ -511,6 +514,16 @@ int TestEdge() {
         WritePrivateProfileStringW(L"LA_INDOORCULLING", L"Mode", L"bogus", ini.c_str());
         LoadConfig();
         CHECK(g_mode == 0 && g_modeInvalid);
+        // switches: a word, a sign or nothing is invalid and gives the default, never 0
+        for (const wchar_t* text : {L"yes", L"-1", L"", L"7", L"1"}) {
+            WritePrivateProfileStringW(L"LA_INDOORCULLING", L"Enabled", text, ini.c_str());
+            LoadConfig();
+            CHECK(g_enabled == 1);
+        }
+        WritePrivateProfileStringW(L"LA_INDOORCULLING", L"Enabled", L"0", ini.c_str());
+        LoadConfig();
+        CHECK(g_enabled == 0);
+        g_enabled = 1;
         DeleteFileW(ini.c_str());
         LoadConfig();  // no ini: defaults
         CHECK(g_mode == 0 && g_patterns.size() == 4);
@@ -728,12 +741,198 @@ int TestStubs() {
     return g_failed ? 1 : 0;
 }
 
+// ---------------------------------------------------------------- change channel
+struct Polled {
+    int result = -1;
+    std::vector<LA_IC_ShowEntry> e;
+};
+Polled PollAll(LA_IC_Cursor& cur, uint32_t maxOut = 1024) {
+    Polled p;
+    std::vector<LA_IC_ShowEntry> buf(maxOut);
+    for (;;) {
+        uint32_t n = 0;
+        p.result = LA_IC_Poll(&g_channel, &cur, buf.data(), maxOut, &n);
+        p.e.insert(p.e.end(), buf.begin(), buf.begin() + n);
+        if (p.result != LA_IC_POLL_OK || n < maxOut) return p;
+    }
+}
+bool Has(const Polled& p, uint32_t vob, uint32_t show) {
+    for (const auto& e : p.e)
+        if (e.vob == vob && e.show == show) return true;
+    return false;
+}
+
+volatile LONG g_stressStop = 0;
+DWORD WINAPI StressWriter(void* arg) {
+    const uint32_t n = *static_cast<uint32_t*>(arg);
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint32_t index = g_channel.writeCount;  // the one writer: this is the index Publish uses
+        Publish(index, uint8_t(index & 1));
+    }
+    InterlockedExchange(&g_stressStop, 1);
+    return 0;
+}
+
+int TestChannel() {
+    // export and layout
+    const LA_IC_ShowChannel* ch = LA_IndoorCulling_GetShowChannel(LA_IC_ABI);
+    CHECK(ch == &g_channel && LA_IC_Valid(ch));
+    CHECK(LA_IndoorCulling_GetShowChannel(2) == nullptr && LA_IndoorCulling_GetShowChannel(0) == nullptr);
+    CHECK(sizeof(LA_IC_ShowChannel) == 0x40 + 8 * LA_IC_CAPACITY && ch->size == sizeof(LA_IC_ShowChannel));
+    CHECK(ch->magic == 0x4349414Cu && memcmp(&ch->magic, "LAIC", 4) == 0);
+    LA_IC_Cursor cur;
+    LA_IC_CursorInit(ch, &cur);
+    uint32_t n = 99;
+    LA_IC_ShowEntry one[1];
+    CHECK(LA_IC_Poll(ch, &cur, one, 1, &n) == LA_IC_POLL_INACTIVE && n == 0);  // not installed yet
+    CHECK(LA_IC_Poll(nullptr, &cur, one, 1, &n) == LA_IC_POLL_BAD);
+    // what Install does after patching
+    InvalidateChannel();
+    SetChannelState(true);
+    CHECK(ch->state == LA_IC_STATE_ACTIVE);
+    CHECK(PollAll(cur).result == LA_IC_POLL_RESYNC);  // generation moved since the cursor was taken
+    CHECK(PollAll(cur).result == LA_IC_POLL_OK);
+
+    FakeWorld w;
+    g_fw = &w;
+    w.Build();
+    const uint32_t sewer = w.Sector("KANAL_01"), house = w.Sector("HAUS_01");
+    w.FinishSectors();
+    const uint32_t web1 = w.Vob("NW_CAVEWEBS_V201.3DS", sewer, FakeWorld::kProg);
+    const uint32_t web2 = w.Vob("DECAL_MISC_SPIDERWEBHANG.TGA", sewer, FakeWorld::kDecal);
+    const uint32_t web3 = w.Vob("NW_MISC_SPIDERWEBS_01.3DS", house, FakeWorld::kProg);
+    w.Vob("NW_CAVEWEBS_V201.3DS", 0, FakeWorld::kProg);  // outdoor: never written, never published
+    Put<uint32_t>(kOGame, w.game);
+    Put<uint32_t>(kActiveCam, w.cam);
+    g_traceRay = reinterpret_cast<FnTraceRay>(reinterpret_cast<void*>(&FakeTraceRay));
+    g_active = true;
+    g_source = 0;
+    g_neighbours = 1;
+    g_dryRun = 0;
+    g_mode = 2;
+    SetPatterns(kDefaultVisuals);
+
+    // first frame: the three indoor webs hidden -> three entries, value 0, in write order
+    const uint32_t gen0 = ch->generation, count0 = ch->writeCount;
+    Frame(w, true, {});
+    Polled p = PollAll(cur);
+    CHECK(p.result == LA_IC_POLL_OK && p.e.size() == 3);
+    CHECK(Has(p, web1, 0) && Has(p, web2, 0) && Has(p, web3, 0));
+    CHECK(ch->writeCount - count0 == 3 && uint32_t(g_flagWrites) == ch->writeCount - count0 && ch->generation == gen0);
+    CHECK(ch->frame == uint32_t(g_frames));
+    // sewer visible: two entries, value 1; the same frame again: nothing new
+    Frame(w, true, {sewer});
+    p = PollAll(cur);
+    CHECK(p.result == LA_IC_POLL_OK && p.e.size() == 2 && Has(p, web1, 1) && Has(p, web2, 1));
+    Frame(w, true, {sewer});
+    CHECK(PollAll(cur).e.empty());
+    // a foreign change is not a write of the plugin: not published
+    Put<uint8_t>(web3 + kVobFlags, uint8_t(Get<uint8_t>(web3 + kVobFlags) | 1));
+    Frame(w, true, {sewer, house});
+    CHECK(PollAll(cur).e.empty() && g_foreignChanges == 1);
+    // DryRun: nothing written, nothing published
+    g_dryRun = 1;
+    Frame(w, true, {});
+    CHECK(PollAll(cur).e.empty());
+    g_dryRun = 0;
+    Frame(w, true, {});
+    p = PollAll(cur);
+    CHECK(p.e.size() == 2 && Has(p, web1, 0) && Has(p, web2, 0));
+    // save: restores are published like any other write
+    OnBeforeSave();
+    p = PollAll(cur);
+    CHECK(p.result == LA_IC_POLL_OK && p.e.size() == 2 && Has(p, web1, 1) && Has(p, web2, 1));
+    // a vob leaves the world: restores published, then the generation moves before the references go -> resync
+    Frame(w, true, {});
+    PollAll(cur);
+    Put<uint32_t>(web2 + kVobTreeNode, 0);
+    Put<uint32_t>(web2 + kVobHomeWorld, 0);
+    const uint32_t gen1 = ch->generation;
+    Frame(w, true, {});
+    CHECK(ch->generation == gen1 + 1);
+    CHECK(PollAll(cur).result == LA_IC_POLL_RESYNC);
+    CHECK(PollAll(cur).result == LA_IC_POLL_OK);
+    // indoor world mode: everything released -> generation moves; empty release (nothing held) does not
+    Frame(w, true, {});
+    PollAll(cur);
+    Put<int>(w.tree + kBspMode, 0);
+    const uint32_t gen2 = ch->generation;
+    Frame(w, true, {});
+    CHECK(ch->generation == gen2 + 1 && g_vobs.empty());
+    Frame(w, true, {});
+    CHECK(ch->generation == gen2 + 1);
+    Put<int>(w.tree + kBspMode, 1);
+    Frame(w, true, {});
+    // partial reads: maxOut 2 over 5 entries -> 2 + 2 + 1, order kept
+    PollAll(cur);
+    const uint32_t base = ch->writeCount;
+    for (uint32_t k = 0; k < 5; ++k) Publish(0x1000 + k, uint8_t(k & 1));
+    LA_IC_ShowEntry two[2];
+    CHECK(LA_IC_Poll(ch, &cur, two, 2, &n) == LA_IC_POLL_OK && n == 2 && two[0].vob == 0x1000 && two[1].vob == 0x1001 && two[1].show == 1);
+    CHECK(LA_IC_Poll(ch, &cur, two, 2, &n) == LA_IC_POLL_OK && n == 2 && two[0].vob == 0x1002 && two[1].vob == 0x1003);
+    CHECK(LA_IC_Poll(ch, &cur, two, 2, &n) == LA_IC_POLL_OK && n == 1 && two[0].vob == 0x1004 && cur.next == base + 5);
+    // overflow: a full ring plus one -> resync, cursor at the present
+    for (uint32_t k = 0; k <= LA_IC_CAPACITY; ++k) Publish(0x2000 + k, 0);
+    CHECK(PollAll(cur).result == LA_IC_POLL_RESYNC && cur.next == ch->writeCount);
+    // capacity - 1 behind is still readable; exactly capacity behind is not (that slot may be being rewritten)
+    for (uint32_t k = 0; k < LA_IC_CAPACITY - 1; ++k) Publish(0x3000 + k, 1);
+    p = PollAll(cur, LA_IC_CAPACITY);
+    CHECK(p.result == LA_IC_POLL_OK && p.e.size() == LA_IC_CAPACITY - 1 && p.e.front().vob == 0x3000 && p.e.back().vob == 0x3000 + LA_IC_CAPACITY - 2);
+    for (uint32_t k = 0; k < LA_IC_CAPACITY; ++k) Publish(0x5000 + k, 1);
+    CHECK(PollAll(cur).result == LA_IC_POLL_RESYNC);
+    // count wrap-around at 2^32
+    g_channel.writeCount = 0xFFFFFFFEu;
+    LA_IC_CursorInit(ch, &cur);
+    for (uint32_t k = 0; k < 4; ++k) Publish(0x4000 + k, 0);
+    p = PollAll(cur);
+    CHECK(p.result == LA_IC_POLL_OK && p.e.size() == 4 && p.e[0].vob == 0x4000 && p.e[3].vob == 0x4003 && ch->writeCount == 2);
+    // fail-safe: everything shown again (published), then inactive + new generation
+    Frame(w, true, {});
+    PollAll(cur);
+    const uint32_t gen3 = ch->generation;
+    FailSafe("test");
+    CHECK(ch->state == 0 && ch->generation == gen3 + 1 && !g_active);
+    CHECK(PollAll(cur).result == LA_IC_POLL_INACTIVE);
+    ReleaseAll(true);
+
+    // stress: one writer thread, this thread reads; every accepted entry must be exactly the one written at that index
+    SetChannelState(true);
+    g_channel.writeCount = 0;
+    LA_IC_CursorInit(ch, &cur);
+    uint32_t total = 3000000;
+    const HANDLE th = CreateThread(nullptr, 0, &StressWriter, &total, 0, nullptr);
+    CHECK(th != nullptr);
+    std::vector<LA_IC_ShowEntry> buf(700);  // smaller than the ring: partial reads too
+    uint32_t accepted = 0, bad = 0, resyncs = 0, polls = 0;
+    for (;;) {
+        const bool last = InterlockedCompareExchange(&g_stressStop, 0, 0) != 0;
+        const uint32_t from = cur.next;
+        const int r = LA_IC_Poll(ch, &cur, buf.data(), uint32_t(buf.size()), &n);
+        ++polls;
+        if (r == LA_IC_POLL_RESYNC) ++resyncs;
+        if (r == LA_IC_POLL_OK)
+            for (uint32_t i = 0; i < n; ++i) {
+                if (buf[i].vob != from + i || buf[i].show != ((from + i) & 1u)) ++bad;
+                ++accepted;
+            }
+        if (polls % 3 == 0) SwitchToThread();  // let the writer overrun the reader now and then
+        if (last && cur.next == ch->writeCount) break;
+    }
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+    printf("  stress: %u written, %u accepted, %u resyncs, %u polls, %u bad\n", total, accepted, resyncs, polls, bad);
+    CHECK(bad == 0 && accepted > 0 && ch->writeCount == total);
+
+    printf("RESULT channel: %d of %d checks failed\n", g_failed, g_checks);
+    return g_failed ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (int code; laimg::RelaunchReserved("LAIC_CHILD", code)) return code;
     if (argc < 3) {
-        printf("usage: laic_harness <Gothic2.exe> fingerprint|patchcheck|names|logic|modes|edge|stubs\n");
+        printf("usage: laic_harness <Gothic2.exe> fingerprint|patchcheck|names|logic|modes|edge|stubs|channel\n");
         return 2;
     }
     if (!laimg::MapExe(argv[1])) return 2;
@@ -746,6 +945,7 @@ int main(int argc, char** argv) {
     if (t == "modes") return TestModes();
     if (t == "edge") return TestEdge();
     if (t == "stubs") return TestStubs();
+    if (t == "channel") return TestChannel();
     printf("unknown test %s\n", argv[2]);
     return 2;
 }

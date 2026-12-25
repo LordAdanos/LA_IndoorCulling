@@ -10,7 +10,7 @@ everything but never hides anything (the "before" picture). Uninstall: delete `L
 
 ## 1. What to check in the log
 
-1. `LA_IndoorCulling v1.0 loaded. ... code check ok (28 ranges)` and `active, Mode=alpha, ...` - otherwise another patch
+1. `LA_IndoorCulling v1.1 loaded. ... code check ok (29 ranges)` and `active, Mode=alpha, ...` - otherwise another patch
    changed that code (`DIFFERS ...` / `bytes differ` names the place; the plugin then stays off and writes this even
    with `Log=0`).
 2. When the world starts: `scan #1 (N ms, Mode=...)`: how many objects were collected, of which kind, why the others
@@ -53,3 +53,31 @@ the sewer, inside the sewer, a cave (east), a house in the upper town.
 - **Original renderer:** with and without the plugin the picture must be the same (at most one frame of delay when a
   room becomes visible).
 - **`Mode=all`** if decoration without see-through parts still shows through somewhere.
+
+## 4. v1.1 (change channel)
+
+Done on 2026-12-25 (vanilla NEWWORLD savegame, `Mode=alpha`, notebook CPU, 4 starts on the harbour street and 4 in a cave,
+with a renderer replacement that reads the channel): code check ok (29 ranges), 3,546 objects collected in 7-12 ms, 2,079-2,278
+managed at exit, 26-34 us per frame on average (0.27-0.94 ms at most). The reader attached every time, took 4,871-5,073
+entries, no resync, no error.
+
+Still open: the rest of the list below (saving, level change, `DryRun=1`, `Enabled=0`, overflow with `Mode=all`) and a start together with
+such a plugin. Only the harness has covered these so far.
+
+1. **Unchanged behaviour:** repeat sections 1 and 3 with v1.1 (harbour street, sewer, cave, house, save / load). The
+   log lines and the visible counts must match v1.0, and the summary's per-frame cost must stay within the v1.0 values
+   (31-36 us average for `Mode=alpha`).
+2. **Export present:** `dumpbin /exports LA_IndoorCulling.dll` lists `LA_IndoorCulling_GetShowChannel` (checked on
+   the build). In the game, a reader module must get a non-`NULL` pointer with magic `LAIC`, ABI 1, and state
+   `active` once the plugin is active.
+3. **Entries match the writes:** with a reader that counts entries, walk from the harbour street into the sewer and
+   back. The number of entries must equal the growth of `flag writes` in the summary line (every write published, no
+   others). Every address must be one of the collected objects (Diag list).
+4. **Save:** a menu save publishes the restores (value 1) before the savegame is written; the next frame publishes the
+   hides again.
+5. **Generation:** loading a savegame and changing the level must each move the generation by at least one before the
+   new scan. The reader must report `RESYNC` once and then continue.
+6. **DryRun=1:** state shows dry run and nothing is published.
+7. **Enabled=0 / code check differs:** the export still answers, state stays 0 (inactive), and the reader falls back.
+8. **Ring overflow:** with `Mode=all` in a large indoor area (4,680 objects), a reader polling only every few seconds
+   must get `RESYNC`, never wrong entries.

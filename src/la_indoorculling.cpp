@@ -1,4 +1,4 @@
-// LA_IndoorCulling v1.0 - Union plugin for Gothic 2 NotR 2.6 fix
+// LA_IndoorCulling v1.1 - Union plugin for Gothic 2 NotR 2.6 fix
 // License: MIT (see LICENSE). Own code, no SDK headers; structure like the other LA_* plugins (single source, 32-bit DLL
 // with static runtime, loaded from System\Autorun by Union, code check against the Steam Gothic2.exe before patching,
 // ini, log). Addresses and their evidence: doc\ADDRESSES.md, analysis: doc\ANALYSE.md.
@@ -24,12 +24,15 @@
 // Only that bit is written - never the visual, position or anything else. Before every oCGame::WriteSavegame
 // 0x006C5250 all hidden vobs are shown again, so nothing of this reaches a savegame. A vob whose bit was changed by
 // someone else (script, mod) is left alone from then on. With an unknown camera nothing is hidden.
-#define LAIC_VERSION "v1.0"
+// v1.1: every bit the plugin writes is also published in a change channel (include\la_ic_show_channel.h, export
+// LA_IndoorCulling_GetShowChannel), so other modules can follow the changes without polling every vob.
+#define LAIC_VERSION "v1.1"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <wctype.h>
 #include <stdio.h>
@@ -38,6 +41,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "../include/la_ic_show_channel.h"
 
 namespace laic {
 
@@ -363,6 +368,36 @@ using FnTraceRay = int(__thiscall*)(uint32_t tree, const float* start, const flo
 
 FnTraceRay g_traceRay = reinterpret_cast<FnTraceRay>(kTraceRay);  // the test harness substitutes a fake
 
+// ---- change channel (public ABI, include\la_ic_show_channel.h) -----------------------------------------
+static_assert(sizeof(LA_IC_ShowEntry) == 8, "ABI 1 entry");
+static_assert(offsetof(LA_IC_ShowChannel, state) == 0x10 && offsetof(LA_IC_ShowChannel, writeCount) == 0x18, "ABI 1 head");
+static_assert(offsetof(LA_IC_ShowChannel, ring) == 0x40, "ABI 1 ring");
+static_assert((LA_IC_CAPACITY & (LA_IC_CAPACITY - 1)) == 0, "capacity must be a power of two");
+LA_IC_ShowChannel g_channel;  // zero-initialised (.bss, 64 KB not in the file); the head is set before DllMain runs
+struct ChannelHead {
+    ChannelHead() {
+        g_channel.magic = LA_IC_MAGIC;
+        g_channel.abi = LA_IC_ABI;
+        g_channel.size = uint32_t(sizeof(LA_IC_ShowChannel));
+        g_channel.capacity = LA_IC_CAPACITY;
+    }
+} g_channelHead;
+
+// one writer: the game thread (render / save hooks, under g_lock); entry first, then the count (full barrier)
+void Publish(uint32_t vob, uint8_t show) {
+    LA_IC_ShowEntry& e = g_channel.ring[g_channel.writeCount & (LA_IC_CAPACITY - 1)];
+    e.vob = vob;
+    e.show = show & 1u;
+    g_channel.frame = uint32_t(g_frames);
+    InterlockedIncrement(reinterpret_cast<volatile LONG*>(&g_channel.writeCount));
+}
+// every address published so far may become invalid (the held references are about to be dropped, or the plugin stops)
+void InvalidateChannel() { InterlockedIncrement(reinterpret_cast<volatile LONG*>(&g_channel.generation)); }
+void SetChannelState(bool active) {
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_channel.state),
+                        LONG((active ? LA_IC_STATE_ACTIVE : 0u) | (g_dryRun ? LA_IC_STATE_DRYRUN : 0u)));
+}
+
 void ReleaseVob(uint32_t vob) {
     __try {
         reinterpret_cast<FnRelease>(kRelease)(vob);
@@ -397,6 +432,7 @@ void SetShow(Entry& w, uint8_t show) {
     }
     w.written = show;
     ++g_flagWrites;
+    Publish(w.vob, show);
 }
 
 // shows every vob we hid (before a save, at unload, before a rescan)
@@ -412,6 +448,7 @@ int RestoreAll() {
 
 void ReleaseAll(bool restore) {
     if (restore) RestoreAll();
+    if (!g_vobs.empty()) InvalidateChannel();  // before a reference is dropped: readers resync
     for (const Entry& w : g_vobs) ReleaseVob(w.vob);
     g_vobs.clear();
 }
@@ -870,6 +907,8 @@ void FailSafe(const char* where) {
         RestoreAll();
     } catch (...) {
     }
+    SetChannelState(false);
+    InvalidateChannel();
     char line[160];
     Fmt(line, "LA_IndoorCulling: exception in %s - plugin switched off, everything shown again", where);
     Log(line, true, true);
@@ -941,11 +980,13 @@ struct CodeRange {
     const char* what;
 };
 // Only the bytes whose behaviour the plugin relies on. Function entries are left out (renderer replacements detour
-// zCBspTree::Render / zCWorld::Render there); so are the portal distance constants other patches change.
+// zCBspTree::Render / zCWorld::Render there); so are the portal distance constants other patches change and the call at
+// 0x0053069D (zMAT4::GetTranslation of the camera vob), which camera plugins redirect.
 constexpr CodeRange kRanges[] = {
     {0x0052E4E8, 0x0052E536, "AddVobsToRenderListOutdoor: indoor-sector vob skipped, show-visual bit"},
     {0x00535180, 0x00535199, "GetSectorNameVobIsIn: vob +0xBC -> poly +0x18 -> material +0x44"},
-    {0x00530681, 0x0053073B, "zCBspTree::Render: camera ray 50000 down, flags 0x60, sector of the hit polygon"},
+    {0x00530681, 0x0053069D, "zCBspTree::Render: camera ray starts at the camera vob"},
+    {0x005306A2, 0x0053073B, "zCBspTree::Render: camera ray 50000 down, flags 0x60, sector of the hit polygon"},
     {0x005346F9, 0x00534726, "ActivateSectorRec: sector +0x3C = bspFrameCtr"},
     {0x00530A8C, 0x00530AB8, "zCBspTree::Render: frame counter +0x88 + 1"},
     {0x00532550, 0x00532566, "zCBspTree::TraceRay entry"},
@@ -975,7 +1016,7 @@ constexpr CodeRange kRanges[] = {
 constexpr int kNumRanges = int(sizeof(kRanges) / sizeof(kRanges[0]));
 // FNV-1a per range, Steam Gothic2.exe 2.6 fix (test\harness.cpp "fingerprint" prints these)
 constexpr uint32_t kExpected[kNumRanges] = {
-    0x2866BFFCu, 0x723CB5E8u, 0x97FB5577u, 0xE20A59BAu, 0x14FE26DEu,
+    0x2866BFFCu, 0x723CB5E8u, 0x011223B6u, 0x56666A98u,0xE20A59BAu, 0x14FE26DEu,
     0xDDBA5D4Bu, 0x2BB35FE5u, 0x31D65254u, 0xD4B3DB94u, 0xE5B707A8u, 0x4157F87Au, 0x8F4EB57Fu,
     0xC4120A2Eu, 0x9E155094u, 0x115B2BB4u, 0xAAE2A3A9u, 0x18F2420Cu, 0x5338F6C6u, 0x6469ED91u, 0x3CAF5BCDu,
     0xE826677Cu, 0x71F69AA5u, 0xCADC22F9u, 0x9681BFACu, 0x752E4D3Fu, 0x460B3072u, 0xC7AE1CDDu, 0x00924154u,
@@ -1014,7 +1055,29 @@ bool IniPath(wchar_t* path, bool besideDll) {
     return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
 }
 
+// Switch words (any case, a comment may follow): no/off/false = 0, yes/on/true = 1; anything else = -1.
+int SwitchWord(const wchar_t* s) {
+    wchar_t w[8] = {};
+    int n = 0;
+    while (*s == L' ' || *s == L'\t') ++s;
+    for (; *s && *s != L' ' && *s != L'\t' && *s != L';'; ++s) {
+        if (n == 7) return -1;
+        w[n++] = (*s >= L'A' && *s <= L'Z') ? wchar_t(*s + 32) : *s;
+    }
+    static const wchar_t* const kOn[] = {L"yes", L"on", L"true"};
+    static const wchar_t* const kOff[] = {L"no", L"off", L"false"};
+    for (const wchar_t* t : kOn)
+        if (!wcscmp(w, t)) return 1;
+    for (const wchar_t* f : kOff)
+        if (!wcscmp(w, f)) return 0;
+    return -1;
+}
 int ReadInt(const wchar_t* ini, const wchar_t* key, int def, int lo, int hi) {
+    wchar_t text[16];  // GetPrivateProfileInt reads a word as 0: "Enabled=yes" would switch the plugin off
+    GetPrivateProfileStringW(L"LA_INDOORCULLING", key, L"", text, 16, ini);
+    const int word = lo == 0 ? SwitchWord(text) : -1;  // a count takes "off", but no "on"
+    if (word == 0 || (word == 1 && hi <= 2)) return word;
+    if (text[0] < L'0' || text[0] > L'9') return def;
     const int v = int(GetPrivateProfileIntW(L"LA_INDOORCULLING", key, def, ini));
     return (v < lo || v > hi) ? def : v;
 }
@@ -1181,6 +1244,8 @@ bool Install(bool checkModule = true) {
     if (!ApplyAll()) return false;
     g_active = true;
     g_installed = true;
+    InvalidateChannel();
+    SetChannelState(true);
     if (g_modeInvalid) Log("LA_IndoorCulling: unknown Mode value in the ini - using Mode=alpha (allowed: alpha, all, list)", true, true);
     std::string pats;
     for (const auto& p : g_patterns) pats += (pats.empty() ? "" : ",") + p;
@@ -1217,6 +1282,12 @@ void LogSummary() {
 
 }  // namespace laic
 
+// Change channel lookup (stable C ABI 1, include\la_ic_show_channel.h). Exported undecorated; returns NULL for an ABI
+// this build does not provide. The block is static data of this pinned DLL: valid until the process ends.
+extern "C" __declspec(dllexport) const LA_IC_ShowChannel* __cdecl LA_IndoorCulling_GetShowChannel(uint32_t abi) {
+    return abi == LA_IC_ABI ? &laic::g_channel : nullptr;
+}
+
 #ifndef LAIC_NO_DLLMAIN
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
@@ -1233,6 +1304,8 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
                 laic::Guard guard;
                 laic::RestoreAll();
                 laic::Remove();
+                laic::SetChannelState(false);
+                laic::InvalidateChannel();
             }
         }
         laic::CloseLog();
